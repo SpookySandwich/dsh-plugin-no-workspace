@@ -111,7 +111,9 @@ function installStandaloneNavigation(ctx) {
     return candidates.find(function (id) {
       const summary = sessions.byId[id];
       const listed = summary?.projectionValues?.agentPreset;
-      return summary && summary.blank && summary.origin !== 'subagent'
+      // Reuse only ordinary conversations. Subagent children and side
+      // conversations (DSH 0.2.3-alpha.3 /side) belong to their parent session.
+      return summary && summary.blank && !summary.origin
         && (preset === undefined || typeof listed !== 'string' || listed === preset)
         && !attached.has(id) && !archived.has(id);
     });

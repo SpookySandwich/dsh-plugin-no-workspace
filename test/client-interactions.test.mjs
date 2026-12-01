@@ -258,11 +258,13 @@ test('explicit workspace creation forwards DSH draft/preset options', t => {
   assert.deepEqual(h.requests, []);
 });
 
-test('draft requests reuse a standalone blank without reusing attached, archived or subagent conversations', async t => {
+test('draft requests reuse a standalone blank without reusing attached, archived, subagent or side conversations', async t => {
   const h = harness(t);
   h.update(sessions(
     summary('attached', { blank: true }), summary('archived', { blank: true }),
-    summary('child', { blank: true, origin: 'subagent' }), summary('standalone', { blank: true }),
+    summary('child', { blank: true, origin: 'subagent' }),
+    summary('side', { blank: true, origin: 'side', parentSessionId: 'standalone', cwd: '/source/project' }),
+    summary('standalone', { blank: true }),
   ), { items: [workspace('workspace', 'attached')], archivedSessionIds: ['archived'] });
   await h.start(undefined, { prompt: 'Draft' });
   assert.deepEqual(h.requests, []);
@@ -278,11 +280,11 @@ test('preset helper reuses only the current eligible standalone blank through th
   assert.deepEqual(h.nativeStarts, []);
 });
 
-for (const kind of ['attached', 'archived', 'subagent', 'started']) {
+for (const kind of ['attached', 'archived', 'subagent', 'side', 'started']) {
   test(`preset request cannot adopt the current ${kind} session or another blank`, async t => {
     const h = harness(t);
     h.update(sessions(summary('other', { blank: true }), summary('selected', {
-      blank: kind !== 'started', origin: kind === 'subagent' ? 'subagent' : undefined, retainedBy: { mainView: 1 },
+      blank: kind !== 'started', origin: ['subagent', 'side'].includes(kind) ? kind : undefined, retainedBy: { mainView: 1 },
     })), { items: kind === 'attached' ? [workspace('current', 'selected')] : [], archivedSessionIds: kind === 'archived' ? ['selected'] : [] });
     await h.start(undefined, { agentPreset: 'cordis' });
     assert.deepEqual(h.requests, [{ url: '/no-workspace/create', body: { agentPreset: 'cordis' } }]);

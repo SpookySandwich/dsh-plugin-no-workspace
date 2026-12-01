@@ -14,7 +14,7 @@ const modules = path.resolve(process.env.DSH_QA_MODULES ?? path.join(root, 'node
 const cli = path.join(modules, '@deepseek-ai/dsh/lib/bin.js');
 assert.ok(fs.existsSync(cli), 'Set DSH_QA_MODULES to an official DSH node_modules directory');
 const version = JSON.parse(fs.readFileSync(path.join(modules, '@deepseek-ai/dsh/package.json'), 'utf8')).version;
-const alpha = ['0.2.3-alpha.1', '0.2.3-alpha.2'].includes(version);
+const alpha = ['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(version);
 const explicitDraftPolicies = alpha || ['0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'].includes(version);
 assert.ok(explicitDraftPolicies || ['0.2.0-rc.2', '0.2.1-rc.2'].includes(version), `Unsupported acceptance runtime: ${version}`);
 const extendedLocaleChecks = !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.5'].includes(version);
@@ -297,7 +297,9 @@ try {
         assert.deepEqual(seeded.memberships, [seeded.workspaceId]);
         const detached = await driver.eval(`fetch('/no-workspace/detach', { method: 'POST', body: JSON.stringify({sessionId: ${JSON.stringify(id)}}) }).then(r => r.json())`);
         assert.equal(detached.detachedCount, 1);
-        assert.equal(cwd, path.join(home, 'fixture-workspace'));
+        // DSH stores workspace paths through fs.realpath. Windows runners can
+        // report os.tmpdir() as an 8.3 short path (C:\Users\RUNNER~1\...).
+        assert.equal(cwd, fs.realpathSync.native(path.join(home, 'fixture-workspace')));
       } else {
         assert.deepEqual(seeded.memberships, []);
         assert.equal(cwd, os.homedir());
