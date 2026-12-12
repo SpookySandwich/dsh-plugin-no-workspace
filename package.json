@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-no-workspace",
   "version": "1.5.7",
-  "description": "Start and detach standalone chats without a mandatory workspace in DeepSeek Harness while preserving the native workspace UI.",
+  "description": "Start a chat in DeepSeek Harness without choosing a workspace, or move an existing chat out of one.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
