@@ -4,7 +4,7 @@
 
 点 [DSH](https://github.com/deepseek-ai/deepseek-harness) 侧栏顶部的 **新建会话** 就能直接聊，不用选工作区。
 
-![选择无工作区后，草稿仍在，收起项目也能看到这次会话](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-no-workspace/main/assets/no-workspace-demo-zh.gif)
+![选择无工作区后，收起项目也能看到这次会话](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-no-workspace/main/assets/no-workspace-demo.gif?raw=1)
 
 ## 安装
 
