@@ -14,7 +14,7 @@ const modules = path.resolve(process.env.DSH_QA_MODULES ?? path.join(root, 'node
 const cli = path.join(modules, '@deepseek-ai/dsh/lib/bin.js');
 assert.ok(fs.existsSync(cli), 'Set DSH_QA_MODULES to an official DSH node_modules directory');
 const version = JSON.parse(fs.readFileSync(path.join(modules, '@deepseek-ai/dsh/package.json'), 'utf8')).version;
-const alpha = ['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(version);
+const alpha = ['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-rc.1'].includes(version);
 const explicitDraftPolicies = alpha || ['0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'].includes(version);
 assert.ok(explicitDraftPolicies || ['0.2.0-rc.2', '0.2.1-rc.2'].includes(version), `Unsupported acceptance runtime: ${version}`);
 const extendedLocaleChecks = !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.5'].includes(version);
@@ -287,6 +287,11 @@ try {
   assert.ok(standaloneId);
   const standaloneBefore = await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(standaloneId)}).then(r=>r.json())`);
   assert.ok(standaloneBefore.stored, 'Fresh standalone is immediately durable');
+  // Issue #7: a chat without a workspace runs in the plugin's folder in the
+  // DSH home, not the account home that holds the temp folder.
+  const standaloneFolder = path.join(home, 'data', 'no-workspace');
+  assert.ok([standaloneFolder, fs.realpathSync.native(standaloneFolder)].includes(standaloneBefore.stored.header.cwd),
+    `Standalone cwd is the plugin folder: ${standaloneBefore.stored.header.cwd}`);
   const populated = [];
   if (alpha) {
     const fresh = await driver.eval(`fetch('/no-workspace/create', { method: 'POST', body: '{}' }).then(r => r.json())`);
@@ -302,7 +307,7 @@ try {
         assert.equal(cwd, fs.realpathSync.native(path.join(home, 'fixture-workspace')));
       } else {
         assert.deepEqual(seeded.memberships, []);
-        assert.equal(cwd, os.homedir());
+        assert.ok([standaloneFolder, fs.realpathSync.native(standaloneFolder)].includes(cwd));
       }
       populated.push({ id, cwd });
       const dot = `[data-dsh-nw-ungrouped] [data-row-key="session:${id}"] [data-state="${state}"]`;

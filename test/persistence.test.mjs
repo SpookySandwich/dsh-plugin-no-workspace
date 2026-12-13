@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createStandaloneSession } from '../lib/index.js';
+
+const testHome = mkdtempSync(join(tmpdir(), 'no-workspace-test-home-'));
+process.env.DSH_HOME = testHome;
+process.on('exit', () => rmSync(testHome, { recursive: true, force: true }));
+
+test('a new standalone chat gets the plugin folder from the native transaction', async () => {
+  let received;
+  await createStandaloneSession({
+    sessionController: { async create(options) { received = options; return { sessionId: options.sessionId }; } },
+  }, { agentPreset: 'qa-preset' });
+  assert.equal(received.cwd, join(testHome, 'data', 'no-workspace'));
+  assert.equal(received.agentPreset, 'qa-preset');
+});
 
 test('modern standalone creation uses the native durable Session Controller transaction', async () => {
   let received;
