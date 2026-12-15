@@ -71,6 +71,8 @@ jobs:
             node: '24.22.3'
           - dsh: '0.3.0-rc.1'
             node: '24.22.3'
+          - dsh: 'latest'
+            node: '24'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

@@ -1,4 +1,4 @@
-// Real DSH 0.2 browser acceptance; owns its host, browser and disposable home.
+// Real DSH browser acceptance; owns its host, browser and disposable home.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -14,9 +14,8 @@ const modules = path.resolve(process.env.DSH_QA_MODULES ?? path.join(root, 'node
 const cli = path.join(modules, '@deepseek-ai/dsh/lib/bin.js');
 assert.ok(fs.existsSync(cli), 'Set DSH_QA_MODULES to an official DSH node_modules directory');
 const version = JSON.parse(fs.readFileSync(path.join(modules, '@deepseek-ai/dsh/package.json'), 'utf8')).version;
-const alpha = ['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-rc.1'].includes(version);
-const explicitDraftPolicies = alpha || ['0.2.1-rc.5', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'].includes(version);
-assert.ok(explicitDraftPolicies || ['0.2.0-rc.2', '0.2.1-rc.2'].includes(version), `Unsupported acceptance runtime: ${version}`);
+const modernWorkspace = !/^0\.2\.[0-2]\b/.test(version);
+const explicitDraftPolicies = !['0.2.0-rc.2', '0.2.1-rc.2'].includes(version);
 const extendedLocaleChecks = !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.5'].includes(version);
 const browserPath = process.env.DSH_QA_BROWSER ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 assert.ok(fs.existsSync(browserPath), 'Set DSH_QA_BROWSER to a Chromium or Edge executable');
@@ -185,7 +184,7 @@ try {
     sidebarChecks.push(sidebar);
     fs.writeFileSync(path.join(output, 'sidebar.json'), JSON.stringify(sidebarChecks, null, 2));
     await driver.shot(`sidebar-${locale}`);
-    if (alpha && (locale === 'en' || locale === 'zh')) {
+    if (modernWorkspace && (locale === 'en' || locale === 'zh')) {
       await driver.click('button[data-dsh-nw-chip]');
       await driver.waitFor(`[...document.querySelectorAll('button[role="menuitem"]')].some(b => b.innerText.trim() === ${JSON.stringify(title)})`, { label: `${locale} standalone picker option` });
       await driver.pressKey('Escape');
@@ -236,7 +235,7 @@ try {
   // that let an already-open standalone satisfy the old workspace wait.
   const beforePickId = await driver.eval('window.__noWorkspaceQa.current()');
   const attachment = `!!document.querySelector('[data-composer-seat] button[aria-label*="qa-transfer.txt"]')`;
-  if (alpha) {
+  if (modernWorkspace) {
     await driver.eval(`(() => {
       const data = new DataTransfer();
       data.items.add(new File(['attachment transfer'], 'qa-transfer.txt', {type: 'text/plain'}));
@@ -246,7 +245,7 @@ try {
   }
   await driver.eval('window.__noWorkspaceQa.holdWorkspaceNavigation()');
   await driver.click('button[data-dsh-nw-chip]');
-  if (alpha) {
+  if (modernWorkspace) {
     const search = 'input[aria-label="Search workspaces"]';
     await driver.waitFor(`!!document.querySelector(${JSON.stringify(search)})`, { label: 'picker search field' });
     await driver.typeInto(search, 'fixture-workspace');
@@ -261,7 +260,7 @@ try {
   await driver.eval('window.__noWorkspaceQa.resumeWorkspaceNavigation()');
   await driver.waitFor(inWorkspace, { label: 'workspace picker selection' });
   await driver.waitFor(`document.querySelector('[data-composer-input]').innerText.includes('LOCAL NO WORKSPACE QA DRAFT')`, { label: 'native draft transfer' });
-  if (alpha) await driver.waitFor(attachment, { label: 'workspace adopted the attachment with the text' });
+  if (modernWorkspace) await driver.waitFor(attachment, { label: 'workspace adopted the attachment with the text' });
   const beforeDetach = await driver.eval(`fetch('/qa/no-workspace').then(r=>r.json())`);
   const selectedForDetach = await driver.eval('window.__noWorkspaceQa.current()');
   assert.ok(beforeDetach.sessionIds.includes(selectedForDetach), 'Waited for actual workspace membership before reopening the picker');
@@ -293,7 +292,7 @@ try {
   assert.ok([standaloneFolder, fs.realpathSync.native(standaloneFolder)].includes(standaloneBefore.stored.header.cwd),
     `Standalone cwd is the plugin folder: ${standaloneBefore.stored.header.cwd}`);
   const populated = [];
-  if (alpha) {
+  if (modernWorkspace) {
     const fresh = await driver.eval(`fetch('/no-workspace/create', { method: 'POST', body: '{}' }).then(r => r.json())`);
     for (const [query, state] of [[`sessionId=${fresh.sessionId}`, 'done'], ['failed', 'error']]) {
       const seeded = await driver.eval(`fetch('/qa/no-workspace?${query}', { method: 'POST' }).then(r => r.json())`);
@@ -514,7 +513,7 @@ try {
     }
     optionChecks.push('semantic chip in all eight host locales after switch, detach, new session and reload', 'real workspace titles do not trigger standalone styling');
   }
-  if (alpha) {
+  if (modernWorkspace) {
     assert.equal(await driver.eval('window.__noWorkspaceQa.checkPluginReload()'), true, 'Reload restores native slots and removes plugin styles before reapplying');
     await driver.shot('reload-before-render');
     await driver.typeInto('[data-composer-input]', ' ');
