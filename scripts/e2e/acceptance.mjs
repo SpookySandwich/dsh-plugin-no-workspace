@@ -47,13 +47,14 @@ fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({ name: 'no-
 // Keep the fixture outside the plugin package so the client-module registry
 // does not mistake its host-only entry for a second copy of the client bundle.
 fs.copyFileSync(path.join(root, 'test/fixtures/browser-acceptance.mjs'), path.join(profile, 'fixture.mjs'));
-const installationDirectory = process.platform === 'win32'
-  && fs.existsSync(path.join(modules, '@deepseek-ai/dsh-api-workspace-controller/lib/types/installation-directory.d.ts'))
-  ? path.join(home, 'fixture-installation') : undefined;
+let installationDirectory;
 let patch = '- insert:\n    - id: no-workspace-qa\n      name: ./fixture.mjs\n';
-if (installationDirectory) {
-  fs.mkdirSync(path.join(installationDirectory, 'fixture-installed-workspace'), { recursive: true });
-  patch += `- id: workspace-controller\n  config:\n    installationDirectory: ${JSON.stringify(fs.realpathSync.native(installationDirectory))}\n`;
+if (process.platform === 'win32'
+  && fs.existsSync(path.join(modules, '@deepseek-ai/dsh-api-workspace-controller/lib/types/installation-directory.d.ts'))) {
+  const directory = path.join(home, 'fixture-installation');
+  fs.mkdirSync(path.join(directory, 'fixture-installed-workspace'), { recursive: true });
+  installationDirectory = fs.realpathSync.native(directory);
+  patch += `- id: workspace-controller\n  config:\n    installationDirectory: ${JSON.stringify(installationDirectory)}\n`;
 }
 fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), patch);
 let hostLog = '', previousHostLog = '', browserLog = '', browser, driver, host;
