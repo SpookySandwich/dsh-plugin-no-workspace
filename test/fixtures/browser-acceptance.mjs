@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { join, basename, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -10,12 +10,25 @@ export async function apply(ctx) {
   assert.ok(basename(home).startsWith('dsh-no-workspace-e2e-'));
   const folder = join(home, 'fixture-workspace');
   await mkdir(folder, { recursive: true });
-  const workspace = ctx.workspaceRegistry.list().find(w => w.path === folder)
-    ?? await ctx.workspaceRegistry.create(folder, 'No Workspace acceptance');
+  const registry = ctx.workspaceRegistry;
+  const environments = registry.environments;
+  const main = environments ? await realpath(folder) : folder;
+  const workspace = registry.list().find(w => (environments ? environments.mainDirectory(w.defaultEnvironmentId) : w.path) === main)
+    ?? await registry.create(folder, 'No Workspace acceptance');
+  if (environments?.get(workspace.defaultEnvironmentId)?.resources.length === 1) {
+    const extra = join(home, 'fixture-workspace-extra');
+    await mkdir(extra, { recursive: true });
+    await environments.setResources(workspace.defaultEnvironmentId, [
+      { kind: 'dir', path: main },
+      { kind: 'dir', path: extra },
+    ]);
+  }
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact', path: '/qa/no-workspace',
     async handler(request, response) {
-      if (request.method === 'DELETE') await ctx.workspaceRegistry.delete(workspace.id);
+      if (request.method === 'DELETE') {
+        for (const entry of registry.list()) await registry.delete(entry.id);
+      }
       if (request.method === 'PATCH') {
         const title = new URL(request.url, 'http://qa.local').searchParams.get('title');
         assert.ok(['No Workspace', 'Choose workspace', '研究資料', 'No Workspace acceptance'].includes(title));
@@ -40,6 +53,7 @@ export async function apply(ctx) {
       const stored = sessionId ? await ctx.sessionPersistence.stat(sessionId) : undefined;
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ workspaceId: workspace.id, sessionIds: [...workspace.sessionIds],
+        workspaceDirectories: environments?.get(workspace.defaultEnvironmentId)?.resources.map(resource => resource.path),
         memberships: sessionId ? ctx.workspaceRegistry.list().filter(w => w.sessionIds.includes(sessionId)).map(w => w.id) : [],
         agentPreset: session ? ctx.sessionProjections.stateOf(session, 'agentPreset') : stored?.header.agentPreset,
         stored: stored ?? null,

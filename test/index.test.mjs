@@ -46,6 +46,32 @@ test('detachSessionFromWorkspaces: detaches session attached to a workspace', as
   assert.equal(result.fromWorkspaces[0].id, 'w1');
 });
 
+test('detachSessionFromWorkspaces: reports the main folder of DSH 0.4 workspaces', async () => {
+  const detached = [];
+  const workspace = (id, defaultEnvironmentId) => ({
+    id, title: id, defaultEnvironmentId, sessionIds: ['s1'],
+    detachSession: async () => { detached.push(id); },
+  });
+  const folders = { 'env-1': '/alpha' };
+  const registry = {
+    list: () => [workspace('w1', 'env-1'), workspace('w2', 'missing')],
+    environments: {
+      get: id => folders[id] && { id, resources: [{ kind: 'dir', path: folders[id] }, { kind: 'dir', path: '/second' }] },
+      mainDirectory(id) {
+        if (!folders[id]) throw new Error(`unknown environment ${id}`);
+        return folders[id];
+      },
+    },
+  };
+
+  const result = await detachSessionFromWorkspaces({ get: () => registry }, 's1');
+  assert.deepEqual(detached, ['w1', 'w2'], 'A missing environment does not stop the detach');
+  assert.deepEqual(result.fromWorkspaces, [
+    { id: 'w1', title: 'w1', path: '/alpha' },
+    { id: 'w2', title: 'w2', path: undefined },
+  ]);
+});
+
 test('detachSessionFromWorkspaces: rejects invalid or empty sessionId', async () => {
   const ctx = { get: () => ({ list: () => [] }) };
   await assert.rejects(

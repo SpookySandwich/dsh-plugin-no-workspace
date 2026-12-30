@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { Context, Service } from '@deepseek-ai/cordis';
 import { JSDOM } from 'jsdom';
 import * as React from 'react';
 import * as ReactDOM from 'react-dom';
 
+const require = createRequire(process.env.DSH_QA_MODULES
+  ? path.resolve(process.env.DSH_QA_MODULES, '../package.json') : import.meta.url);
+const { Context, Service } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')));
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
 const expectedSlots = {
@@ -33,6 +38,7 @@ test('client waits for its declared DSH services and registers after they become
   const warnings = [];
   const requests = [];
   const opened = [];
+  const sessionList = { ids: [], byId: {} };
   const window = dom.window;
   window.__ModuleLoader__ = { load({ id, factory }) {
     assert.equal(id, pkg.name);
@@ -40,10 +46,15 @@ test('client waits for its declared DSH services and registers after they become
   } };
   runInNewContext(bundle, {
     window, document: window.document, navigator: window.navigator,
-    MutationObserver: window.MutationObserver, queueMicrotask,
+    MutationObserver: window.MutationObserver, queueMicrotask, AbortController, AbortSignal,
     console: { warn: (...args) => warnings.push(args), error: (...args) => warnings.push(args), log() {} },
     setTimeout, clearTimeout, setInterval, clearInterval,
-    fetch: async url => { requests.push(url); return { ok: true, json: async () => ({ ok: true, sessionId: 'created' }) }; },
+    fetch: async url => {
+      requests.push(url);
+      sessionList.ids.push('created');
+      sessionList.byId.created = { id: 'created', retainedBy: {} };
+      return { ok: true, json: async () => ({ ok: true, sessionId: 'created' }) };
+    },
   });
   assert.ok(plugin.inject?.includes('slots'), 'Do not apply before slots are ready');
   const injected = [];
@@ -52,13 +63,13 @@ test('client waits for its declared DSH services and registers after they become
     register: () => () => {}, entries: () => [], subscribe: () => () => {},
   };
   const services = {
-    slots, sessions: { list: { subscribe: () => () => {}, getSnapshot: () => ({ ids: [], byId: {} }) } },
+    slots, sessions: { list: { subscribe: () => () => {}, getSnapshot: () => sessionList } },
     workspaces: { list: { subscribe: () => () => {}, getSnapshot: () => ({ items: [] }) } },
     locale: {}, modules: {}, timer: {}, conversation: {},
   };
-  const fiber = ctx.plugin(plugin);
+  const fiber = (ctx.use ?? ctx.plugin).call(ctx, plugin);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(fiber.state, 0);
+  assert.notEqual(fiber.isReady, true);
   assert.deepEqual(injected, []);
   class NavigationService extends Service {
     constructor(context) { super(context, 'uiWorkspace'); }
@@ -71,8 +82,8 @@ test('client waits for its declared DSH services and registers after they become
     if (service === 'uiWorkspace') navigation = new NavigationService(ctx);
     else ctx.provide(service, services[service]);
   }
-  await fiber;
-  assert.equal(fiber.state, 2, String(fiber.error ?? 'client did not start'));
+  await fiber.await();
+  assert.ok(fiber.isReady ?? !fiber.error, String(fiber.error ?? 'client did not start'));
   assert.deepEqual(injected.sort(), expectedSlots[pkg.name].sort());
   assert.equal(warnings.length, 0, 'Registration must not hide initialization errors');
   await navigation.startSession();

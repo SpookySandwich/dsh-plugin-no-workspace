@@ -17,6 +17,7 @@ const version = JSON.parse(fs.readFileSync(path.join(modules, '@deepseek-ai/dsh/
 const modernWorkspace = !/^0\.2\.[0-2]\b/.test(version);
 const explicitDraftPolicies = !['0.2.0-rc.2', '0.2.1-rc.2'].includes(version);
 const extendedLocaleChecks = !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.1-rc.5'].includes(version);
+const workspaceMarks = !/^0\.[23]\./.test(version);
 const browserPath = process.env.DSH_QA_BROWSER ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 assert.ok(fs.existsSync(browserPath), 'Set DSH_QA_BROWSER to a Chromium or Edge executable');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-no-workspace-e2e-'));
@@ -46,7 +47,15 @@ fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({ name: 'no-
 // Keep the fixture outside the plugin package so the client-module registry
 // does not mistake its host-only entry for a second copy of the client bundle.
 fs.copyFileSync(path.join(root, 'test/fixtures/browser-acceptance.mjs'), path.join(profile, 'fixture.mjs'));
-fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), '- insert:\n    - id: no-workspace-qa\n      name: ./fixture.mjs\n');
+const installationDirectory = process.platform === 'win32'
+  && fs.existsSync(path.join(modules, '@deepseek-ai/dsh-api-workspace-controller/lib/types/installation-directory.d.ts'))
+  ? path.join(home, 'fixture-installation') : undefined;
+let patch = '- insert:\n    - id: no-workspace-qa\n      name: ./fixture.mjs\n';
+if (installationDirectory) {
+  fs.mkdirSync(path.join(installationDirectory, 'fixture-installed-workspace'), { recursive: true });
+  patch += `- id: workspace-controller\n  config:\n    installationDirectory: ${JSON.stringify(fs.realpathSync.native(installationDirectory))}\n`;
+}
+fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), patch);
 let hostLog = '', previousHostLog = '', browserLog = '', browser, driver, host;
 const processes = [];
 const origins = [];
@@ -55,7 +64,8 @@ let debugPort;
 let browserIsolation;
 function startHost() {
   host = spawn(process.execPath, ['--expose-internals', cli, '--profile', 'web', '--no-open', '--port', '0'], {
-    env: { ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1' },
+    env: { ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1',
+      ...(installationDirectory ? { SSH_TTY: 'dsh-qa-browser' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   processes.push({ kind: 'host', pid: host.pid });
@@ -80,6 +90,18 @@ async function stop(child) {
   else child.kill();
   await done;
 }
+async function restartHost() {
+  await driver.send('Page.navigate', { url: 'about:blank' });
+  await stop(host);
+  previousHostLog += hostLog;
+  hostLog = '';
+  startHost();
+  const url = await waitFor(() => hostLog.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/[^\s]*)/)?.[1], 'host restart', 180000);
+  origins.push(new URL(url).origin);
+  await driver.send('Page.navigate', { url });
+  await driver.waitFor('!!window.__noWorkspaceQa', { timeoutMs: 60000, label: 'restarted client boot' });
+  return url;
+}
 try {
   const url = await waitFor(() => hostLog.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/[^\s]*)/)?.[1], 'host startup', 180000);
   origins.push(new URL(url).origin);
@@ -88,7 +110,14 @@ try {
   { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   browser.stderr.on('data', data => browserLog += data);
   processes.push({ kind: 'browser', pid: browser.pid });
-  const port = Number(await waitFor(() => browserLog.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)?.[1], 'browser startup'));
+  const portFile = path.join(home, 'browser', 'DevToolsActivePort');
+  const port = Number(await waitFor(() => {
+    if (fs.existsSync(portFile)) {
+      const port = Number(fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+      if (port > 0) return port;
+    }
+    return browserLog.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/)?.[1];
+  }, 'browser startup'));
   debugPort = port;
   driver = await Driver.attach({ debugPort: port, appOrigin: new URL(url).origin, shotDir: output });
   browserIsolation = await checkBrowserIsolation(driver, path.join(home, 'browser'));
@@ -262,6 +291,11 @@ try {
   await driver.waitFor(`document.querySelector('[data-composer-input]').innerText.includes('LOCAL NO WORKSPACE QA DRAFT')`, { label: 'native draft transfer' });
   if (modernWorkspace) await driver.waitFor(attachment, { label: 'workspace adopted the attachment with the text' });
   const beforeDetach = await driver.eval(`fetch('/qa/no-workspace').then(r=>r.json())`);
+  const multiFolder = beforeDetach.workspaceDirectories !== undefined;
+  if (workspaceMarks || multiFolder) {
+    assert.deepEqual(beforeDetach.workspaceDirectories, ['fixture-workspace', 'fixture-workspace-extra']
+      .map(folder => fs.realpathSync.native(path.join(home, folder))), 'The real workspace has both folders in order');
+  }
   const selectedForDetach = await driver.eval('window.__noWorkspaceQa.current()');
   assert.ok(beforeDetach.sessionIds.includes(selectedForDetach), 'Waited for actual workspace membership before reopening the picker');
   await driver.clickText('button[aria-haspopup="menu"]', 'No Workspace acceptance');
@@ -301,14 +335,16 @@ try {
         assert.deepEqual(seeded.memberships, [seeded.workspaceId]);
         const detached = await driver.eval(`fetch('/no-workspace/detach', { method: 'POST', body: JSON.stringify({sessionId: ${JSON.stringify(id)}}) }).then(r => r.json())`);
         assert.equal(detached.detachedCount, 1);
+        assert.equal(detached.fromWorkspaces[0].id, seeded.workspaceId);
         // DSH stores workspace paths through fs.realpath. Windows runners can
         // report os.tmpdir() as an 8.3 short path (C:\Users\RUNNER~1\...).
         assert.equal(cwd, fs.realpathSync.native(path.join(home, 'fixture-workspace')));
+        assert.equal(detached.fromWorkspaces[0].path, cwd, 'Detach reports the folder of the workspace');
       } else {
         assert.deepEqual(seeded.memberships, []);
         assert.ok([standaloneFolder, fs.realpathSync.native(standaloneFolder)].includes(cwd));
       }
-      populated.push({ id, cwd });
+      populated.push({ id, cwd, fromWorkspace: state === 'error' });
       const dot = `[data-dsh-nw-ungrouped] [data-row-key="session:${id}"] [data-state="${state}"]`;
       await driver.waitFor(`document.querySelector(${JSON.stringify(dot)})?.getBoundingClientRect().width > 0`, { label: `native ${state} indicator on standalone row` });
     }
@@ -341,24 +377,33 @@ try {
     await driver.waitFor(`!document.querySelector('[data-sidebar-chat]')`, { label: 'sidebar chat closed' });
     assert.equal(requests.length, requestsBeforeEmbedded, 'An embedded conversation sends no plugin requests');
   }
-  await driver.send('Page.navigate', { url: 'about:blank' });
-  await stop(host);
-  previousHostLog = hostLog;
-  hostLog = '';
-  startHost();
-  const restartedUrl = await waitFor(() => hostLog.match(/dsh web: (http:\/\/127\.0\.0\.1:\d+\/[^\s]*)/)?.[1], 'host restart', 180000);
-  origins.push(new URL(restartedUrl).origin);
-  await driver.send('Page.navigate', { url: restartedUrl });
-  await driver.waitFor('!!window.__noWorkspaceQa', { timeoutMs: 60000, label: 'restarted client boot' });
+  await restartHost();
   // Client registration precedes native selection restoration. Let the Host's
   // restored view finish opening before the test selects a different session.
   await driver.waitFor(openComplete, { timeoutMs: 60000, label: 'restarted native selection' });
-  for (const { id, cwd } of populated) {
+  for (const { id, cwd, fromWorkspace } of populated) {
     const restored = await driver.eval(`fetch('/qa/no-workspace?sessionId=${id}').then(r => r.json())`);
     assert.deepEqual(restored.memberships, []);
+    assert.equal(restored.stored.header.id, id);
     assert.equal(restored.stored.header.cwd, cwd);
-    await driver.eval(`window.__noWorkspaceQa.open(${JSON.stringify(id)})`);
-    await driver.waitFor(`window.__noWorkspaceQa.current() === '${id}' && document.body.innerText.includes('Persisted message for ${id}')`, { label: 'reopened standalone history' });
+    const history = `Persisted message for ${id}`;
+    const search = multiFolder && fromWorkspace;
+    if (search) {
+      await driver.click('button[aria-label="Search sessions"]');
+      await driver.typeInto('input[placeholder="Search sessions"]', history);
+      const results = '[role="tree"][aria-label="Search results"] [role="treeitem"]';
+      await driver.waitFor(`Array.from(document.querySelectorAll(${JSON.stringify(results)})).some(row => row.innerText.includes(${JSON.stringify(history)}))`, { label: 'detached session in native content search' });
+      await driver.shot('multi-folder-detach-search');
+      await driver.clickText(results, history);
+    } else {
+      await driver.eval(`window.__noWorkspaceQa.open(${JSON.stringify(id)})`);
+    }
+    await driver.waitFor(`window.__noWorkspaceQa.current() === '${id}' && document.body.innerText.includes(${JSON.stringify(history)})`, { label: 'reopened standalone history' });
+    if (search) {
+      const row = `[data-dsh-nw-ungrouped] [data-row-key="session:${id}"]`;
+      await driver.waitFor(`${openComplete} && document.querySelector(${JSON.stringify(row)})?.getAttribute('aria-selected') === 'true'`, { label: 'searched session selected under No Workspace' });
+      await driver.shot('multi-folder-detached');
+    }
   }
   for (const [id, before] of [[detachedId, durableBefore], [standaloneId, standaloneBefore]]) {
     const after = await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(id)}).then(r=>r.json())`);
@@ -389,6 +434,25 @@ try {
       await driver.waitFor(`window.__noWorkspaceQa.workspaceTitle(${JSON.stringify(fixture.workspaceId)}) === ${JSON.stringify(title)}`, { label: 'native workspace rename projection' });
       await driver.eval(`window.__noWorkspaceQa.start(undefined, ${JSON.stringify(fixture.workspaceId)})`);
       await driver.waitFor(`window.__noWorkspaceQa.workspaceOf(window.__noWorkspaceQa.current()) === ${JSON.stringify(title)} && window.__noWorkspaceQa.opened(window.__noWorkspaceQa.current())`, { label: 'named real workspace selected' });
+      if (workspaceMarks && title === 'Choose workspace') {
+        // On reload the chip is standalone until the workspace list arrives.
+        // It then gains a mark and a title equal to the native placeholder,
+        // which React has no reason to write again.
+        await driver.eval(`sessionStorage.setItem('no-workspace-qa-mark', '1')`);
+        await driver.send('Page.reload');
+        const chip = await driver.waitFor(`(() => {
+          const button = document.querySelector('[data-composer-seat] button[aria-haspopup="menu"]');
+          const spans = [...button.querySelectorAll(':scope > span')].map(span => span.textContent);
+          return ${openComplete} && !button.hasAttribute('data-dsh-nw-chip') && spans.length === 2 && spans;
+        })()`, { timeoutMs: 60000, label: 'marked workspace chip after reload' });
+        assert.deepEqual(chip, ['QA mark', title], 'A mark leaves the native workspace title in place');
+        assert.equal(await driver.eval(`document.querySelector('[data-composer-seat] button[aria-haspopup="menu"]').getAttribute('aria-label')`), 'Choose workspace');
+        const prompt = '[role="dialog"] button[aria-label="Close"]';
+        if (await driver.waitFor(`!!document.querySelector(${JSON.stringify(prompt)})`, { timeoutMs: 5000 }).catch(() => false)) await driver.click(prompt);
+        await driver.waitFor('!document.querySelector(\'[role="dialog"]\')', { label: 'workspace chip visible after onboarding closes' });
+        await driver.shot('chip-workspace-mark');
+        await driver.eval('window.__noWorkspaceQa.removeWorkspaceMark()');
+      }
       const realChip = `[...document.querySelectorAll('[data-composer-seat] button[aria-haspopup="menu"]')].find(b=>b.innerText.trim()===${JSON.stringify(title)})`;
       await driver.waitFor(`!!(${realChip}) && !(${realChip}).hasAttribute('data-dsh-nw-chip')`, { label: 'real title must not identify a standalone chip' });
       assert.equal(await driver.eval(`(${realChip}).getAttribute('aria-label')`), 'Choose workspace');
@@ -415,43 +479,178 @@ try {
     await driver.waitFor(`window.__noWorkspaceQa.current() === ${JSON.stringify(detachedId)} && window.__noWorkspaceQa.opened(${JSON.stringify(detachedId)})`, { label: 'restore original detached blank' });
   }
   const optionChecks = [];
-  if (version !== '0.2.0-rc.2') {
-    await driver.waitFor('window.__noWorkspaceQa', { label: 'QA client registration' });
-    // Invoke the actual Settings/Add-plugin creator callback, including seat.stage().
-    const originalBlank = await driver.eval('window.__noWorkspaceQa.current()');
-    await driver.waitFor(`window.__noWorkspaceQa.blanks().find(b => b.id === ${JSON.stringify(originalBlank)})?.preset === 'standard'`, { label: 'original blank preset projection' });
-    const blanksBeforeCreator = await driver.eval('window.__noWorkspaceQa.blanks()');
-    const createCount = requests.filter(r => r.path === '/no-workspace/create').length;
-    await driver.eval('window.__noWorkspaceQa.creator()');
-    await waitFor(() => requests.filter(r => r.path === '/no-workspace/create').length > createCount, 'real creator request');
-    await driver.waitFor(`window.__noWorkspaceQa.current() !== ${JSON.stringify(originalBlank)}`, { label: 'creator preserves different-preset blank' });
-    const creatorId = await driver.eval('window.__noWorkspaceQa.current()');
-    await driver.waitFor(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(creatorId)}).then(r=>r.json()).then(s=>s.agentPreset === 'cordis')`, { label: 'creator applies requested preset to new blank' });
-    assert.equal(requests.filter(r => r.path === '/no-workspace/create').at(-1).body.sessionId, undefined);
-    const afterCreator = await driver.eval('window.__noWorkspaceQa.blanks()');
-    assert.deepEqual(afterCreator.map(b => b.id).sort(), [...blanksBeforeCreator.map(b => b.id), creatorId].sort());
-    for (const other of blanksBeforeCreator) {
-      // rc.2's native callback stages cordis on the original blank itself;
-      // rc.5 deliberately removed that mutation for a different listed preset.
-      const expected = version === '0.2.1-rc.2' && other.id === originalBlank ? 'cordis' : other.preset;
-      assert.equal((await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(other.id)}).then(r=>r.json())`)).agentPreset, expected,
-        'Creator must not change another blank preset');
+  const pluginDraftPreset = version === '0.2.0-rc.2' ? undefined : await driver.waitFor('window.__noWorkspaceQa.pluginDraftPreset()', { label: 'native plugin draft action' });
+  const agentMode = pluginDraftPreset === 'ptc';
+  const defaultPreset = agentMode ? 'ptc' : 'standard';
+  const pluginPrompt = 'Help me create a DSH plugin.';
+  const draftSource = agentMode ? await driver.eval(`window.__noWorkspaceQa.start({agentPreset: 'standard'})`) : detachedId;
+  async function startPluginDraft(screenshot) {
+    if (!agentMode) return driver.eval('window.__noWorkspaceQa.startPluginDraft()');
+    await driver.click('button[aria-label="Plugins"]');
+    await driver.click('button[aria-label="Choose how to add a plugin"]');
+    if (screenshot) await driver.shot(screenshot);
+    await driver.clickText('[role="menuitem"]', 'Let the agent create a plugin');
+  }
+  if (multiFolder) optionChecks.push('multi-folder detach reports the main directory and reopens history through sidebar search');
+  if (workspaceMarks) {
+    const keptSelection = [];
+    const targetId = populated[0].id;
+    const targetRow = `[data-row-key="session:${targetId}"]`;
+    const selected = `window.__noWorkspaceQa.current() === ${JSON.stringify(targetId)} && ${openComplete}`;
+    for (const preset of [false, true]) {
+      const kind = preset ? 'plugin-draft' : 'new-session';
+      await driver.eval(`window.__noWorkspaceQa.open(${JSON.stringify(draftSource)})`);
+      await driver.waitFor(`window.__noWorkspaceQa.current() === ${JSON.stringify(draftSource)} && ${openComplete}`, { label: 'source blank for pending creation' });
+      if (await driver.eval(`!!document.querySelector(${JSON.stringify(accountClose)})`)) await driver.click(accountClose);
+      const before = requests.length;
+      await driver.eval('window.__noWorkspaceQa.holdCreatedSession()');
+      if (preset) await startPluginDraft();
+      else await driver.click('button[aria-label="New session"]');
+      await waitFor(() => requests.length > before && pendingRequests.size === 0, `${kind} creation request completed`);
+      const createdId = await driver.waitFor('window.__noWorkspaceQa.hiddenSessionIds()[0]', { label: `${kind} row held before publication` });
+      assert.deepEqual(requests.slice(before), [{ path: '/no-workspace/create', body: preset ? { agentPreset: pluginDraftPreset } : {} }]);
+      assert.equal(await driver.eval(`window.__noWorkspaceQa.listed(${JSON.stringify(createdId)})`), false);
+      if (await driver.eval(`!!document.querySelector(${JSON.stringify(accountClose)})`)) await driver.click(accountClose);
+      await driver.click(targetRow);
+      await driver.waitFor(selected, { label: `${kind} user selected a conversation while publication was held` });
+      await driver.shot(`${kind}-sidebar-selected`);
+      assert.equal(await driver.eval('window.__noWorkspaceQa.releaseCreatedSession()'), createdId);
+      await driver.waitFor(`window.__noWorkspaceQa.listed(${JSON.stringify(createdId)})`, { label: `${kind} row published` });
+      keptSelection.push(await driver.eval(selected));
+      await driver.shot(`${kind}-after-publication`);
+      const created = await driver.eval(`fetch('/qa/no-workspace?sessionId=${createdId}').then(r => r.json())`);
+      assert.equal(created.stored.header.id, createdId, 'The host-created session remains durable');
+      assert.deepEqual(created.memberships, []);
     }
-    await driver.eval('window.__noWorkspaceQa.creator()');
-    await waitFor(() => requests.filter(r => r.path === '/no-workspace/create').length === createCount + 2, 'same-preset creator request');
-    assert.equal(requests.filter(r => r.path === '/no-workspace/create').at(-1).body.sessionId, creatorId);
-    assert.equal(await driver.eval('window.__noWorkspaceQa.current()'), creatorId);
-    await waitFor(() => pendingRequests.size === 0, 'creator response completed');
-    await driver.waitFor(`window.__noWorkspaceQa.opened(${JSON.stringify(creatorId)})`, { label: 'creator session open completed' });
-    await driver.eval(`[...document.querySelectorAll('button[aria-label="New session"]')].find(b=>b.getBoundingClientRect().width>0).click()`);
-    await driver.waitFor(`window.__noWorkspaceQa.current() !== ${JSON.stringify(creatorId)}`, { label: 'plain New Session after creator' });
-    const plainId = await driver.eval('window.__noWorkspaceQa.current()');
-    await driver.waitFor(`window.__noWorkspaceQa.opened(${JSON.stringify(plainId)})`, { label: 'plain session open completed' });
-    assert.equal((await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(plainId)}).then(r=>r.json())`)).agentPreset, 'standard');
-    optionChecks.push(explicitDraftPolicies
-      ? 'real preset creator preserves different-preset blanks and reuses matching blank'
-      : 'real preset creator and matching-blank reuse (rc.2 native staging still changes original blank)',
-    'plain New Session restores default preset');
+    assert.deepEqual(keptSelection, [true, true], 'New Session and the plugin draft action keep the later sidebar selection');
+
+    const workspaceId = await driver.eval(`fetch('/qa/no-workspace').then(r => r.json()).then(fixture => fixture.workspaceId)`);
+    await driver.eval(`window.__noWorkspaceQa.start(undefined, ${JSON.stringify(workspaceId)})`);
+    await driver.waitFor(inWorkspace, { label: 'workspace selected before testing detach ordering' });
+    if (await driver.waitFor(`!!document.querySelector(${JSON.stringify(accountClose)})`, { timeoutMs: 2500 }).catch(() => false)) await driver.click(accountClose);
+    const detachSource = await driver.eval('window.__noWorkspaceQa.current()');
+    await driver.typeInto('[data-composer-input]', 'DRAFT FROM THE DETACHED SESSION');
+    await driver.eval('window.__noWorkspaceQa.holdNavigationResponses()');
+    await driver.clickText('[data-composer-seat] button[aria-haspopup="menu"]', 'No Workspace acceptance', { exact: true });
+    await driver.clickText('button[role="menuitem"]', 'No Workspace', { exact: true });
+    const detach = await driver.waitFor('window.__noWorkspaceQa.heldResponse("/no-workspace/detach")', { label: 'committed detach response held' });
+    assert.equal(detach.detached, true);
+    const detached = await driver.eval(`fetch('/qa/no-workspace?sessionId=${detachSource}').then(r => r.json())`);
+    assert.deepEqual(detached.memberships, []);
+    await driver.click('button[aria-label="New session"]');
+    const newer = await driver.waitFor('window.__noWorkspaceQa.heldResponse("/no-workspace/create")', { label: 'committed New Session response held' });
+    assert.ok(newer.sessionId && newer.sessionId !== detachSource);
+    await driver.eval(`(async () => {
+      window.__noWorkspaceQa.releaseNavigationResponse('/no-workspace/detach');
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      window.__noWorkspaceQa.releaseNavigationResponse('/no-workspace/create');
+      window.__noWorkspaceQa.restoreNavigationResponses();
+    })()`);
+    await driver.waitFor(`window.__noWorkspaceQa.current() === ${JSON.stringify(newer.sessionId)} && ${noWorkspace}
+      && document.querySelector('[data-composer-input]')?.innerText.trim() === ''`, { label: 'New Session wins after both replies' });
+    if (await driver.waitFor(`!!document.querySelector(${JSON.stringify(accountClose)})`, { timeoutMs: 2500 }).catch(() => false)) await driver.click(accountClose);
+    await driver.shot('detach-then-new-session');
+    await driver.eval(`window.__noWorkspaceQa.open(${JSON.stringify(detachSource)})`);
+    await driver.waitFor(`window.__noWorkspaceQa.current() === ${JSON.stringify(detachSource)} && ${noWorkspace}
+      && document.querySelector('[data-composer-input]')?.innerText.includes('DRAFT FROM THE DETACHED SESSION')`,
+    { label: 'opening the detached session by ID keeps its native draft' });
+    optionChecks.push('a late detach reply cannot override the newer New Session and keeps the native draft on the detached ID');
+    await driver.eval(`window.__noWorkspaceQa.open(${JSON.stringify(draftSource)})`);
+    await driver.waitFor(`window.__noWorkspaceQa.current() === ${JSON.stringify(draftSource)} && ${openComplete}`, { label: 'restore draft source after pending creation checks' });
+    optionChecks.push('a later sidebar selection survives delayed publication for New Session and the plugin draft action');
+  }
+  if (pluginDraftPreset) {
+    const input = '[data-composer-input]';
+    const text = `document.querySelector('${input}')?.innerText.trim()`;
+    const originalBlank = draftSource;
+    await driver.waitFor(`window.__noWorkspaceQa.blanks().find(b => b.id === ${JSON.stringify(originalBlank)})?.preset === 'standard'`, { label: 'different-preset blank projection' });
+    const blanksBeforeDraft = await driver.eval('window.__noWorkspaceQa.blanks()');
+    const creates = () => requests.filter(r => r.path === '/no-workspace/create');
+    const createCount = creates().length;
+    const oldRecoveryFile = path.join(home, 'data/no-workspace-recovery/profile-web.json');
+    if (agentMode) {
+      fs.mkdirSync(path.dirname(oldRecoveryFile), { recursive: true });
+      fs.writeFileSync(oldRecoveryFile, '{ broken json');
+    }
+    if (agentMode) await driver.eval('window.__noWorkspaceQa.holdCreatedSession()');
+    await startPluginDraft('add-plugin-menu');
+    await waitFor(() => creates().length === createCount + 1 && pendingRequests.size === 0, 'native plugin draft response');
+    let delayedId;
+    if (agentMode) {
+      delayedId = await driver.waitFor('window.__noWorkspaceQa.hiddenSessionIds()[0]', { label: 'Add Plugin session held before publication' });
+      await driver.sleep(16000);
+      assert.equal(await driver.eval(`window.__noWorkspaceQa.listed(${JSON.stringify(delayedId)})`), false);
+      await driver.shot('add-plugin-awaiting-publication');
+      assert.equal(await driver.eval('window.__noWorkspaceQa.releaseCreatedSession()'), delayedId);
+    }
+    const draftId = await driver.waitFor(`${noWorkspace} && window.__noWorkspaceQa.current() !== ${JSON.stringify(originalBlank)} && window.__noWorkspaceQa.current()`, { label: 'new standalone plugin draft' });
+    if (agentMode) assert.equal(draftId, delayedId);
+    await driver.waitFor(`fetch('/qa/no-workspace?sessionId=${draftId}').then(r=>r.json()).then(s=>s.agentPreset === ${JSON.stringify(pluginDraftPreset)})`, { label: 'host applies the requested plugin draft preset' });
+    assert.deepEqual(creates().at(-1).body, { agentPreset: pluginDraftPreset });
+    const afterDraft = await driver.eval('window.__noWorkspaceQa.blanks()');
+    assert.deepEqual(afterDraft.map(b => b.id).sort(), [...blanksBeforeDraft.map(b => b.id), draftId].sort());
+    for (const other of blanksBeforeDraft) {
+      const expected = version === '0.2.1-rc.2' && other.id === originalBlank ? pluginDraftPreset : other.preset;
+      assert.equal((await driver.eval(`fetch('/qa/no-workspace?sessionId=${other.id}').then(r=>r.json())`)).agentPreset, expected,
+        'The native plugin draft preserves the preset on other blanks');
+    }
+    const existingDraft = 'EXISTING AGENT DRAFT';
+    if (agentMode) {
+      await driver.waitFor(`${text} === ${JSON.stringify(pluginPrompt)}`, { label: 'native Add Plugin inserts its prompt once despite a malformed old recovery file' });
+      assert.equal(fs.readFileSync(oldRecoveryFile, 'utf8'), '{ broken json');
+      await driver.shot('add-plugin-with-old-recovery-file');
+      optionChecks.push('native Add Plugin opens with its prompt after publication is delayed beyond 15 seconds',
+        'native Add Plugin works with a malformed file from the excluded Saved sessions prototype');
+      await driver.eval(`window.__noWorkspaceQa.start({prompt: ${JSON.stringify(existingDraft)}, whenDraftExists: 'replace'})`);
+      await driver.waitFor(`${text} === ${JSON.stringify(existingDraft)}`, { label: 'matching blank has a draft before append' });
+    }
+    const beforeReuse = creates().length;
+    await startPluginDraft();
+    await waitFor(() => creates().length === beforeReuse + 1 && pendingRequests.size === 0, 'matching-preset plugin draft response');
+    assert.equal(creates().at(-1).body.sessionId, draftId);
+    assert.equal(creates().at(-1).body.agentPreset, pluginDraftPreset);
+    await driver.waitFor(`${noWorkspace} && window.__noWorkspaceQa.current() === ${JSON.stringify(draftId)}`, { label: 'matching plugin draft reopened' });
+    if (agentMode) {
+      await driver.waitFor(`${text}?.replace(/\\s+/g, ' ') === ${JSON.stringify(`${existingDraft} ${pluginPrompt}`)}`, { label: 'native Add Plugin appends its prompt once to existing text' });
+      await driver.shot('add-plugin-appended');
+    }
+    await driver.click('button[aria-label="New session"]');
+    const plainId = await driver.waitFor(`${noWorkspace} && window.__noWorkspaceQa.current() !== ${JSON.stringify(draftId)} && window.__noWorkspaceQa.current()`, { label: 'fresh standalone New Session after plugin draft' });
+    const plain = await driver.eval(`fetch('/qa/no-workspace?sessionId=${plainId}').then(r=>r.json())`);
+    assert.equal(plain.agentPreset, defaultPreset);
+    assert.deepEqual(plain.memberships, []);
+    assert.deepEqual(creates().at(-1).body, {});
+    await driver.waitFor(`${text} === ''`, { label: 'plain New Session has an empty draft' });
+    optionChecks.push(agentMode ? 'native Add Plugin preserves a Legacy blank and appends its prompt once to an Agent Mode draft'
+      : 'native Creator action and matching-blank reuse', 'plain New Session creates a fresh standalone with the host default preset');
+    if (installationDirectory) {
+      const folder = path.join(installationDirectory, 'fixture-installed-workspace');
+      const dialog = '[role="dialog"]';
+      const workspaceCount = await driver.eval('window.__noWorkspaceQa.workspaceCount()');
+      async function chooseInstalledFolder() {
+        await driver.click('button[data-dsh-nw-chip]');
+        await driver.clickText('button[role="menuitem"]', 'Add workspace…', { exact: true });
+        await driver.click(`${dialog} button[aria-label="Edit path"]`);
+        const field = `${dialog} input[aria-label="Edit path"]`;
+        await driver.eval(`document.querySelector(${JSON.stringify(field)}).select()`);
+        await driver.typeInto(field, folder);
+        await driver.pressKey('Enter');
+        await driver.clickText(`${dialog} button`, 'Open', { exact: true });
+        await driver.waitFor(`document.querySelector('${dialog}')?.innerText.includes('Consider another location for this workspace')`, { label: 'native installation-directory confirmation' });
+        assert.equal(await driver.eval('window.__noWorkspaceQa.workspaceCount()'), workspaceCount);
+      }
+      await chooseInstalledFolder();
+      await driver.shot('installation-directory-confirmation');
+      await driver.click(`${dialog} button[aria-label="Close"]`);
+      await driver.waitFor(noWorkspace, { label: 'declined installation folder leaves standalone open' });
+      assert.equal(await driver.eval('window.__noWorkspaceQa.current()'), plainId);
+      await chooseInstalledFolder();
+      await driver.clickText(`${dialog} button`, 'Add anyway', { exact: true });
+      await driver.waitFor(`${openComplete} && window.__noWorkspaceQa.workspaceOf(window.__noWorkspaceQa.current()) === 'fixture-installed-workspace'`, { label: 'accepted folder opens as a real workspace' });
+      assert.equal(await driver.eval('window.__noWorkspaceQa.workspaceCount()'), workspaceCount + 1);
+      await driver.shot('installation-directory-accepted');
+      optionChecks.push('native Windows installation-directory confirmation can be declined or accepted from the wrapped picker');
+    }
     for (const withWorkspace of [true, false]) {
       if (!withWorkspace) {
         await driver.eval(`fetch('/qa/no-workspace', {method: 'DELETE'}).then(r=>r.json())`);
@@ -460,12 +659,12 @@ try {
         await driver.eval(`document.querySelector('button[aria-label="New session in No Workspace acceptance"]').click()`);
         await driver.waitFor(inWorkspace, { label: 'active workspace before preset helper' });
       }
-      const id = await driver.eval(`window.__noWorkspaceQa.start({agentPreset: 'cordis', clearPreviousDraft: false})`);
+      const id = await driver.eval(`window.__noWorkspaceQa.start({agentPreset: ${JSON.stringify(pluginDraftPreset)}, clearPreviousDraft: false})`);
       assert.ok(id);
       await driver.waitFor(noWorkspace, { label: 'preset helper stays standalone' });
       const state = await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(id)}).then(r=>r.json())`);
       assert.deepEqual(state.memberships, []);
-      assert.equal(state.agentPreset, 'cordis', 'Host applies the requested preset');
+      assert.equal(state.agentPreset, pluginDraftPreset, 'Host applies the requested preset');
       const prompt = `STANDALONE OPTIONS ${withWorkspace}`;
       const draftId = await driver.eval(`window.__noWorkspaceQa.start({prompt: ${JSON.stringify(prompt)}, clearPreviousDraft: true})`);
       await driver.waitFor(`document.querySelector('[data-composer-input]')?.innerText.includes(${JSON.stringify(prompt)})`, { label: 'standalone prompt initialized' });
@@ -474,11 +673,11 @@ try {
       assert.equal(await driver.eval(`document.querySelector('[data-composer-input]').innerText.includes(${JSON.stringify(prompt)})`), true);
       await driver.eval(`window.__noWorkspaceQa.start({clearPreviousDraft: true})`);
       await driver.waitFor(`document.querySelector('[data-composer-input]')?.innerText.trim() === ''`, { label: 'explicit draft clear' });
-      const combined = await driver.eval(`window.__noWorkspaceQa.start({agentPreset: 'cordis', prompt: 'COMBINED PRESET AND DRAFT', clearPreviousDraft: true})`);
+      const combined = await driver.eval(`window.__noWorkspaceQa.start({agentPreset: ${JSON.stringify(pluginDraftPreset)}, prompt: 'COMBINED PRESET AND DRAFT', clearPreviousDraft: true})`);
       await driver.waitFor(`document.querySelector('[data-composer-input]')?.innerText.includes('COMBINED PRESET AND DRAFT')`, { label: 'fresh preset draft initialized before navigation' });
       const combinedState = await driver.eval(`fetch('/qa/no-workspace?sessionId=' + ${JSON.stringify(combined)}).then(r=>r.json())`);
       assert.deepEqual(combinedState.memberships, []);
-      assert.equal(combinedState.agentPreset, 'cordis');
+      assert.equal(combinedState.agentPreset, pluginDraftPreset);
       if (explicitDraftPolicies) {
         await driver.eval(`window.__noWorkspaceQa.start({prompt: 'APPENDED DRAFT', whenDraftExists: 'append'})`);
         await driver.waitFor(`document.querySelector('[data-composer-input]')?.innerText.includes('APPENDED DRAFT')`, { label: 'native append draft policy' });
@@ -512,6 +711,7 @@ try {
       if (locale === 'ja') await driver.shot('chip-ja-reloaded');
     }
     optionChecks.push('semantic chip in all eight host locales after switch, detach, new session and reload', 'real workspace titles do not trigger standalone styling');
+    if (workspaceMarks) optionChecks.push('workspace chip keeps its title beside another plugin mark');
   }
   if (modernWorkspace) {
     assert.equal(await driver.eval('window.__noWorkspaceQa.checkPluginReload()'), true, 'Reload restores native slots and removes plugin styles before reapplying');
@@ -522,6 +722,8 @@ try {
   }
   fs.writeFileSync(path.join(output, 'chip-checks.json'), JSON.stringify(chipChecks, null, 2));
   assert.deepEqual(driver.appErrors(), []);
+  assert.equal(await driver.eval("fetch('/no-workspace/saved-sessions', { method: 'POST', body: '{}' }).then(r => r.status)"), 400);
+  assert.equal(await driver.eval("!!document.querySelector('[data-dsh-nw-saved]')"), false);
   browserIsolation = await checkBrowserIsolation(driver, path.join(home, 'browser'), origins);
   const screenshot = await driver.shot('acceptance');
   driver.close();
@@ -549,5 +751,5 @@ try {
   fs.writeFileSync(path.join(output, 'ownership.json'), JSON.stringify({ home, profile, browserProfile: path.join(home, 'browser'), origins, debugPort, processes }, null, 2));
   assert.equal(path.dirname(home), path.resolve(os.tmpdir()));
   assert.ok(path.basename(home).startsWith('dsh-no-workspace-e2e-'));
-  fs.rmSync(home, { recursive: true, force: true });
+  await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

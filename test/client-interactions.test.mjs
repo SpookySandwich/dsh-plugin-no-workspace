@@ -13,7 +13,7 @@ const main = id => summary(id, { retainedBy: { mainView: 1 } });
 const workspace = (workspaceId, ...sessionIds) => ({ workspaceId, sessionIds });
 const response = value => ({ ok: true, json: async () => ({ ok: true, ...value }) });
 
-function harness(t, { request, draftResult = 'applied', locale = 'en' } = {}) {
+function harness(t, { request, draftResult = 'applied', locale = 'en', publishCreated = true, nativeNavigation = false } = {}) {
   const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'https://qa.test/' });
   dom.window.document.documentElement.lang = locale;
   let plugin;
@@ -30,11 +30,20 @@ function harness(t, { request, draftResult = 'applied', locale = 'en' } = {}) {
   dom.window.__ModuleLoader__ = { load({ factory }) { plugin = factory(() => React); } };
   runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
     window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
-    MutationObserver: dom.window.MutationObserver, queueMicrotask,
+    MutationObserver: dom.window.MutationObserver, queueMicrotask, AbortController, AbortSignal,
     console: { ...console, error: (...args) => errors.push(args) }, setTimeout, clearTimeout,
     fetch: async (url, options) => {
       requests.push({ url, body: JSON.parse(options.body) });
-      return request ? request(url, options) : response({ detached: true, sessionId: 'created' });
+      const result = await (request ? request(url, options) : response({ detached: true, sessionId: 'created' }));
+      if (!publishCreated || url !== '/no-workspace/create') return result;
+      return { ...result, async json() {
+        const body = await result.json();
+        if (body.sessionId && !sessionSnapshot.byId[body.sessionId]) {
+          sessionSnapshot = sessions(...Object.values(sessionSnapshot.byId), summary(body.sessionId));
+          for (const fn of [...listeners]) fn();
+        }
+        return body;
+      } };
     },
   });
   const entry = { options: { priority: 0 }, component: function NativePicker() { return null; } };
@@ -44,9 +53,20 @@ function harness(t, { request, draftResult = 'applied', locale = 'en' } = {}) {
   const nativeStarts = [];
   const nativeOptions = [];
   const nativeReceivers = [];
+  let navigationController = new AbortController();
+  const layout = {
+    beginNavigation() {
+      navigationController.abort();
+      navigationController = new AbortController();
+      return navigationController.signal;
+    },
+  };
   const uiWorkspace = Object.create({
     startSession(workspaceId, options) { nativeStarts.push(workspaceId); nativeOptions.push(options); nativeReceivers.push(this); return 'native-result'; },
-    openSession(id) { opened.push(id); },
+    openSession(id) {
+      opened.push(id);
+      navigationController.abort();
+    },
     notify(notice) { notices.push(notice); },
   });
   const originalStart = uiWorkspace.startSession;
@@ -62,9 +82,11 @@ function harness(t, { request, draftResult = 'applied', locale = 'en' } = {}) {
   const entries = { sidebar, 'shell.leading': sidebar, 'conversation.hero.workspace': entry, 'conversation.composer.bar': composer };
   const ctx = {
     effect(setup) { return setup(); },
+    get: name => nativeNavigation && name === 'layout' ? layout : undefined,
     sessions: {
       list: { getSnapshot: () => sessionSnapshot, subscribe },
       retain(id) {
+        assert.ok(sessionSnapshot.byId[id], `Cannot retain unknown session ${id}`);
         retained.add(id);
         return { binding: { sessionId: id }, release() { retained.delete(id); } };
       },
@@ -76,7 +98,7 @@ function harness(t, { request, draftResult = 'applied', locale = 'en' } = {}) {
     } } },
     workspaces: { list: { getSnapshot: () => workspaceSnapshot, subscribe } },
     uiWorkspace,
-    slots: { inject(_name, register) { register(); }, entries: name => entries[name] ? [entries[name]] : [], subscribe: () => () => {} },
+    slots: { inject(_name, register) { return register(); }, register: () => () => {}, entries: name => entries[name] ? [entries[name]] : [], subscribe: () => () => {} },
   };
   const disposers = [plugin.apply(ctx)];
   t.after(() => { disposers.reverse().forEach(dispose => dispose()); dom.window.close(); });
@@ -234,6 +256,83 @@ test('different concurrent preset requests retain their own creation and draft o
   await Promise.all(['first', 'second'].map(agentPreset => h.start(undefined, { agentPreset, prompt: agentPreset })));
   assert.deepEqual(h.requests.map(r => r.body.agentPreset), ['first', 'second']);
   assert.deepEqual(h.drafts.map(d => [d.sessionId, d.prompt]), [['created-1', 'first'], ['created-2', 'second']]);
+});
+
+test('a newly created session opens with its draft after it appears in the client list', async t => {
+  const h = harness(t, { publishCreated: false });
+  const pending = h.start(undefined, { agentPreset: 'cordis', prompt: 'Keep this draft' });
+  await tick();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.listeners.size, 1);
+  assert.deepEqual(h.opened, []);
+  assert.deepEqual(h.drafts, []);
+  h.update(sessions(main('selected'), summary('created')));
+  assert.equal(await pending, 'created');
+  assert.deepEqual(h.opened, ['created']);
+  assert.equal(h.drafts[0].prompt, 'Keep this draft');
+  assert.equal(h.listeners.size, 0);
+});
+
+test('a later native selection cancels the wait for a draft session', async t => {
+  const h = harness(t, { publishCreated: false, nativeNavigation: true });
+  const pending = h.start(undefined, { agentPreset: 'cordis', prompt: 'Superseded draft' });
+  await tick();
+  assert.equal(h.listeners.size, 1);
+  h.uiWorkspace.openSession('other');
+  assert.equal(await pending, 'created');
+  assert.equal(h.listeners.size, 0);
+  h.update(sessions(main('other'), summary('created')));
+  assert.deepEqual(h.opened, ['other']);
+  assert.deepEqual(h.drafts, []);
+  assert.deepEqual(h.notices, []);
+});
+
+test('a fresh action does not reuse a request cancelled before its reply', async t => {
+  const replies = [];
+  const h = harness(t, { nativeNavigation: true, request: () => new Promise(resolve => replies.push(resolve)) });
+  const first = h.start();
+  await tick();
+  h.uiWorkspace.openSession('other');
+  const second = h.start();
+  await tick();
+  assert.equal(replies.length, 2);
+  replies[0](response({ sessionId: 'old' }));
+  assert.equal(await first, 'old');
+  const third = h.start();
+  await tick();
+  assert.equal(replies.length, 2, 'The old reply did not remove the current in-flight request');
+  replies[1](response({ sessionId: 'new' }));
+  assert.deepEqual(await Promise.all([second, third]), ['new', 'new']);
+  assert.deepEqual(h.opened, ['other', 'new']);
+  assert.deepEqual(h.notices, []);
+});
+
+test('a committed detach cannot reopen its source after a newer creation', async t => {
+  const replies = new Map();
+  const h = harness(t, { nativeNavigation: true, request: url => new Promise(resolve => replies.set(url, resolve)) });
+  h.update(sessions(summary('selected', { blank: true, retainedBy: { mainView: 1 } })), { items: [workspace('real', 'selected')] });
+  const detach = h.pick('::dsh-no-workspace');
+  await tick();
+  const create = h.start();
+  await tick();
+  replies.get('/no-workspace/detach')(response({ detached: true }));
+  await detach;
+  assert.deepEqual(h.opened, []);
+  replies.get('/no-workspace/create')(response({ sessionId: 'new' }));
+  assert.equal(await create, 'new');
+  assert.deepEqual(h.opened, ['new']);
+});
+
+test('disposal releases a pending session list subscription', async t => {
+  const h = harness(t, { publishCreated: false, nativeNavigation: true });
+  const pending = h.start();
+  await tick();
+  assert.equal(h.listeners.size, 1);
+  h.dispose();
+  await pending;
+  h.update(sessions(summary('created')));
+  assert.equal(h.listeners.size, 0);
+  assert.deepEqual(h.opened, []);
 });
 
 test('late preset creation after disposal cannot prepare a draft or navigate', async t => {
@@ -545,6 +644,38 @@ test('standalone chip follows semantic picker state through all host locales and
   assert.equal(label.textContent, 'Native prompt (en)');
   assert.equal(button.getAttribute('aria-label'), 'Native prompt (en)');
   assert.equal(button.hasAttribute('data-dsh-nw-chip'), false);
+});
+
+test('another plugin\'s workspace mark is never taken for the chip label', async t => {
+  const h = harness(t);
+  h.document.body.innerHTML = '<button aria-haspopup="menu" aria-label="Choose workspace"><svg></svg><span>Choose workspace</span><svg></svg></button>';
+  const button = h.document.querySelector('button');
+  const label = button.querySelector('span');
+  const anchorRef = { current: button };
+  const render = h.mountPicker({ anchorRef, selectedId: undefined });
+  await tick();
+  assert.equal(label.textContent, 'No Workspace');
+  // DSH 0.4 puts marks in a span before the folder. The real title equals the
+  // native placeholder, so React does not write the label again.
+  const mark = h.document.createElement('span');
+  mark.innerHTML = '<span><i></i><span>Build machine</span></span>';
+  const content = mark.innerHTML;
+  button.prepend(mark);
+  render({ anchorRef, selectedId: 'real-workspace' });
+  await tick();
+  assert.equal(label.textContent, 'Choose workspace');
+  assert.equal(button.hasAttribute('data-dsh-nw-chip'), false);
+  // While the workspace list loads, DSH can show a mark with nothing selected.
+  render({ anchorRef, selectedId: undefined });
+  await tick();
+  assert.equal(label.textContent, 'No Workspace');
+  assert.equal(mark.innerHTML, content, 'The mark keeps its own nodes');
+  mark.remove();
+  render({ anchorRef, selectedId: undefined });
+  await tick();
+  assert.equal(label.textContent, 'No Workspace');
+  h.dispose();
+  assert.equal(label.textContent, 'Choose workspace');
 });
 
 test('the synthetic picker row follows a live locale switch over an unchanged workspace list', t => {

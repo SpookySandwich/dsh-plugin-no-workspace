@@ -71,6 +71,10 @@ jobs:
             node: '24.22.3'
           - dsh: '0.3.0-rc.1'
             node: '24.22.3'
+          - dsh: '0.4.0-rc.2'
+            node: '24.22.3'
+          - dsh: '0.4.1-alpha.1'
+            node: '24.22.3'
           - dsh: 'latest'
             node: '24'
     steps:
@@ -86,6 +90,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content package.json | ConvertFrom-Json).version
           npm install --prefix "$env:RUNNER_TEMP/dsh-runtime" --strict-peer-deps --no-audit --no-fund --save-exact "@deepseek-ai/dsh@${{ matrix.dsh }}" "$env:RUNNER_TEMP/dsh-plugin-no-workspace-$version.tgz"
+      - name: Check client lifecycle with the pinned host Cordis
+        if: matrix.dsh == '0.4.0-rc.2' || matrix.dsh == '0.4.1-alpha.1'
+        run: node --test test/client-loading.test.mjs
+        env:
+          DSH_QA_MODULES: ${{ runner.temp }}/dsh-runtime/node_modules
       - run: npm run test:e2e
         env:
           DSH_QA_MODULES: ${{ runner.temp }}/dsh-runtime/node_modules

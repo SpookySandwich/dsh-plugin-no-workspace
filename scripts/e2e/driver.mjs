@@ -8,9 +8,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export class Driver {
-  constructor({ debugPort, appOrigin, shotDir }) {
+  constructor({ debugPort, appOrigin, shotDir, targetId }) {
     this.debugPort = debugPort;
     this.appOrigin = appOrigin;
+    this.targetId = targetId;
     this.shotDir = shotDir;
     this.logs = [];
     this._id = 0;
@@ -26,8 +27,10 @@ export class Driver {
 
   async _connect() {
     const targets = await (await fetch(`http://127.0.0.1:${this.debugPort}/json/list`)).json();
-    const page = targets.find((t) => t.type === 'page' && t.url.includes(this.appOrigin.replace(/^https?:\/\//, '')))
-      ?? targets.find((t) => t.type === 'page' && !t.url.startsWith('devtools://'));
+    const page = this.targetId === undefined
+      ? targets.find((t) => t.type === 'page' && t.url.includes(this.appOrigin.replace(/^https?:\/\//, '')))
+        ?? targets.find((t) => t.type === 'page' && !t.url.startsWith('devtools://'))
+      : targets.find((t) => t.type === 'page' && t.id === this.targetId);
     if (!page) throw new Error('no attachable page target');
     this.ws = new WebSocket(page.webSocketDebuggerUrl);
     this.ws.onmessage = (event) => {
